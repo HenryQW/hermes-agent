@@ -4890,6 +4890,7 @@ def _cmd_update_impl(args, gateway_mode: bool):
                 _drain_budget = 45.0
 
             restarted_services = []
+            deferred_services = []
             failed_or_stale_units = []
             killed_pids = set()
             relaunched_profiles = []
@@ -4982,6 +4983,37 @@ def _cmd_update_impl(args, gateway_mode: bool):
                             _main_pid = 0
 
                         _graceful_ok = False
+                        _self_restart_scheduled = _defer_self_gateway_restart_if_needed(
+                            svc_name,
+                            scope,
+                            _main_pid,
+                        )
+                        if _self_restart_scheduled is not None:
+                            # The updater itself is a child of this gateway
+                            # (most commonly a no_agent cron script). Sending
+                            # SIGUSR1 here would make the gateway wait for the
+                            # updater while the updater waits for the gateway.
+                            # Hand the restart to a separate transient unit so
+                            # this process can exit and release the cron work
+                            # unit first.
+                            print(
+                                f"  → {svc_name}: updater is inside this gateway; "
+                                "deferring restart until the updater exits..."
+                            )
+                            if _self_restart_scheduled:
+                                deferred_services.append(svc_name)
+                                return
+                            failed_or_stale_units.append(svc_name)
+                            print(
+                                f"  ⚠ Could not defer {svc_name} safely; "
+                                "restart it manually after this update:"
+                            )
+                            _scope_flag = "--user " if scope == "user" else ""
+                            _sudo_hint = "sudo " if scope == "system" else ""
+                            print(
+                                f"      {_sudo_hint}systemctl {_scope_flag}restart {svc_name}"
+                            )
+                            return
                         if _main_pid > 0:
                             print(
                                 f"  → {svc_name}: draining (up to {int(_drain_budget)}s)..."
@@ -5293,10 +5325,14 @@ def _cmd_update_impl(args, gateway_mode: bool):
                 except (ProcessLookupError, PermissionError):
                     pass
 
-            if restarted_services or killed_pids:
+            if restarted_services or deferred_services or killed_pids:
                 print()
                 for svc in restarted_services:
                     print(f"  ✓ Restarted {svc}")
+                for svc in deferred_services:
+                    print(
+                        f"  ✓ Scheduled restart {svc} after the updater exits"
+                    )
                 if relaunched_profiles:
                     names = ", ".join(relaunched_profiles)
                     print(f"  ✓ Restarting manual gateway profile(s): {names}")
@@ -5329,7 +5365,7 @@ def _cmd_update_impl(args, gateway_mode: bool):
                         pass
             _warn_incomplete_gateway_fleet_restart(failed_or_stale_units)
 
-            if not restarted_services and not killed_pids:
+            if not restarted_services and not deferred_services and not killed_pids:
                 # No gateways were running — nothing to do
                 pass
 
@@ -5487,6 +5523,112 @@ def _wait_for_service_active(
         if _time.monotonic() >= deadline:
             return False
         _time.sleep(0.5)
+
+
+def _is_current_process_descendant_of_gateway(main_pid: int) -> bool:
+    """Return whether the updater is running inside the gateway being restarted.
+
+    ``hermes update`` is normally an external CLI, but cron scripts can run as
+    children of the gateway process.  Sending SIGUSR1 to that gateway from the
+    child creates a circular wait: the gateway drains the cron work unit while
+    the updater waits for the gateway to exit.  Keep this process-tree check
+    here rather than relying on a cron-specific environment variable so it also
+    protects dashboard and other in-band update callers.
+    """
+    if main_pid <= 0:
+        return False
+    try:
+        from hermes_cli.gateway import _is_pid_ancestor_of_current_process
+
+        return bool(_is_pid_ancestor_of_current_process(main_pid))
+    except Exception:
+        # A failed ancestry probe must not change the normal external-update
+        # path. The existing graceful restart remains the safe fallback.
+        return False
+
+
+def _defer_systemd_gateway_restart(
+    svc_name: str,
+    scope: str,
+    updater_pid: int,
+) -> bool:
+    """Schedule a self-gateway restart outside the updater's service cgroup.
+
+    A transient systemd service survives the gateway restart.  It waits for
+    the updater process to exit, gives its cron wrapper a short settle window
+    to release the active work unit, and then restarts the target gateway.
+    ``systemctl restart`` cannot be run inline because systemd would kill the
+    updater as part of the service cgroup teardown.
+    """
+    if not svc_name or updater_pid <= 0:
+        return False
+
+    scope_args = ["--user"] if scope == "user" else []
+    systemctl_cmd = ["systemctl", *scope_args, "restart", svc_name]
+    unit_suffix = hashlib.sha256(
+        f"{svc_name}:{updater_pid}".encode("utf-8")
+    ).hexdigest()[:10]
+    unit_name = f"hermes-update-restart-{updater_pid}-{unit_suffix}"
+    wait_script = (
+        'target="$1"; shift; '
+        'while kill -0 "$target" 2>/dev/null; do sleep 0.2; done; '
+        'sleep 2; exec "$@"'
+    )
+    command = [
+        "systemd-run",
+        *scope_args,
+        "--no-block",
+        "--collect",
+        f"--unit={unit_name}",
+        "/bin/sh",
+        "-c",
+        wait_script,
+        "hermes-update-restart",
+        str(updater_pid),
+        *systemctl_cmd,
+    ]
+    try:
+        result = subprocess.run(
+            command,
+            capture_output=True,
+            text=True,
+            encoding="utf-8",
+            errors="replace",
+            timeout=10,
+        )
+    except (FileNotFoundError, subprocess.TimeoutExpired, OSError) as exc:
+        logger.warning(
+            "Could not schedule self-gateway restart for %s: %s",
+            svc_name,
+            exc,
+        )
+        return False
+    if result.returncode != 0:
+        detail = (result.stderr or result.stdout or "").strip()
+        logger.warning(
+            "systemd-run could not schedule self-gateway restart for %s%s",
+            svc_name,
+            f": {detail}" if detail else "",
+        )
+        return False
+    return True
+
+
+def _defer_self_gateway_restart_if_needed(
+    svc_name: str,
+    scope: str,
+    main_pid: int,
+) -> Optional[bool]:
+    """Return whether a self-gateway restart was scheduled.
+
+    ``None`` means this update process is external to the target gateway and
+    the normal graceful SIGUSR1 path should be used. ``True``/``False`` mean
+    this is the self-restart case and scheduling succeeded/failed.
+    """
+    if not _is_current_process_descendant_of_gateway(main_pid):
+        return None
+    return _defer_systemd_gateway_restart(svc_name, scope, os.getpid())
+
 
 def _service_restart_sec(
     scope_cmd_: list,
